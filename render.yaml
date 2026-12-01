@@ -1,0 +1,55 @@
+services:
+  - type: web
+    name: deadlinepilot-ai-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        value: sqlite:////data/deadlinepilot.db
+      - key: AGENT_MAX_RETRIES
+        value: "2"
+      - key: AI_CACHE_TTL_SECONDS
+        value: "1800"
+      - key: FALLBACK_AI_PROVIDER
+        sync: false
+      - key: FALLBACK_AI_API_KEY
+        sync: false
+      - key: FALLBACK_AI_MODEL
+        sync: false
+      - key: FALLBACK_AI_BASE_URL
+        value: https://api.openai.com/v1
+    disk:
+      name: deadlinepilot-sqlite-data
+      mountPath: /data
+      sizeGB: 1
+
+  - type: web
+    name: deadlinepilot-ai-frontend
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm install && npm run build
+    staticPublishPath: dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: VITE_API_BASE_URL
+        sync: false
+      - key: VITE_SUPABASE_URL
+        sync: false
+      - key: VITE_SUPABASE_ANON_KEY
+        sync: false

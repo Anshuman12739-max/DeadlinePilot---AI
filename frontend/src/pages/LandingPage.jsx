@@ -1,4 +1,5 @@
 import { Link } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
 import {
   Activity,
   ArrowRight,
@@ -47,10 +48,11 @@ const FEATURES = [
 ];
 
 export default function LandingPage() {
+  const { session } = useAuth();
   return (
     <div className="min-h-screen flex flex-col">
       {/* Top Navbar */}
-      <header className="border-b border-slate-800/70 bg-[#060916]/80 backdrop-blur-xl sticky top-0 z-20">
+      <header className="border-b border-white/[0.07] bg-[#080B16]/85 backdrop-blur-xl sticky top-0 z-20">
         <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-500 to-blue-500 flex items-center justify-center shadow-glow">
@@ -65,13 +67,27 @@ export default function LandingPage() {
           </div>
 
           <div className="flex items-center gap-3">
-            <Link to="/dashboard" className="btn-secondary">
-              Dashboard
-            </Link>
-            <Link to="/planner" className="btn-primary">
-              Start Planning
-              <ArrowRight className="w-4 h-4" />
-            </Link>
+            {session ? (
+              <>
+                <Link to="/dashboard" className="btn-secondary">
+                  Overview
+                </Link>
+                <Link to="/planner" className="btn-primary">
+                  Open AI Planner
+                  <ArrowRight className="w-4 h-4" />
+                </Link>
+              </>
+            ) : (
+              <>
+                <Link to="/login" className="btn-secondary">
+                  Sign In
+                </Link>
+                <Link to="/signup" className="btn-primary">
+                  Get Started
+                  <ArrowRight className="w-4 h-4" />
+                </Link>
+              </>
+            )}
           </div>
         </div>
       </header>

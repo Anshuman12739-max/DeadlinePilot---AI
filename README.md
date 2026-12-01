@@ -13,26 +13,34 @@ DeadlinePilot AI is a full-stack autonomous student task and study planning agen
 ```
 DeadlinePilot AI/
 ├── backend/
-│   ├── main.py            # FastAPI REST API + CORS + lifecycle
-│   ├── agent.py           # Gemini function-calling planner, executor & replanner
-│   ├── tools.py           # Task Database Tool (SQLite) & Schedule Calculator Tool
-│   ├── database.py        # SQLAlchemy SQLite engine & WAL configuration
-│   ├── models.py          # goals, tasks, agent_runs, agent_activity, replanning_history
-│   ├── schemas.py         # Strict Pydantic request/response & tool validation schemas
-│   ├── config.py          # Environment configuration (.env)
+│   ├── main.py                  # FastAPI REST API + CORS + Auth + lifecycle
+│   ├── agent.py                 # Planner, autonomous executor, replanner & study assistant
+│   ├── ai_service.py            # Provider-independent AI orchestration, retry/429 handling, fallback & cache
+│   ├── auth.py                  # Supabase JWT verification & user isolation dependency
+│   ├── tools.py                 # Audited SQLite/DB tools & deterministic Schedule Calculator tools
+│   ├── database.py              # SQLAlchemy engine (SQLite WAL / PostgreSQL support)
+│   ├── models.py                # goals, tasks, agent_runs, agent_activity, replanning_history
+│   ├── schemas.py               # Strict Pydantic request/response schemas
+│   ├── config.py                # Environment configuration & hot-reload (.env)
+│   ├── supabase_schema.sql      # Optional PostgreSQL + RLS schema for Supabase migration
 │   ├── requirements.txt
 │   ├── .env.example
-│   └── tests/test_api.py  # Pytest integration & tool validation suite
+│   └── tests/
+│       ├── test_api.py            # Integration, auth & user isolation test suite
+│       └── test_ai_resilience.py  # 429 quota/rate-limit, fallback, cache & workflow tests
 ├── frontend/
 │   ├── src/
-│   │   ├── components/    # Layout, StatusBadge, PriorityBadge, ConfirmModal, Toast
-│   │   ├── pages/         # Landing, Dashboard, AI Planner, Tasks, Schedule, Activity, History
-│   │   ├── hooks/         # Live polling hook
-│   │   ├── services/      # REST API client
+│   │   ├── components/          # Layout, ProtectedRoute, StatusBadge, PriorityBadge, MetricCard, Toast
+│   │   ├── context/             # Supabase AuthContext
+│   │   ├── lib/                 # Supabase JS client
+│   │   ├── pages/               # Login, Signup, ResetPassword, Dashboard, Planner, Tasks, Schedule, Activity, Assistant, Replanning, History, Demo, Settings
+│   │   ├── hooks/               # Live polling hook
+│   │   ├── services/            # REST API client (VITE_API_BASE_URL + Bearer token)
 │   │   ├── App.jsx
 │   │   └── index.css
 │   ├── package.json
 │   └── .env.example
+├── render.yaml                  # Render Blueprint (Backend Web Service + Frontend Static Site)
 └── README.md
 ```
 
@@ -100,7 +108,9 @@ Edit `backend/.env` and set your Google Gemini API key:
 
 ```env
 GEMINI_API_KEY=your_actual_gemini_api_key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_PUBLISHABLE_KEY=your_supabase_anon_or_publishable_key
 ```
 
 Start the FastAPI backend:
@@ -114,6 +124,7 @@ uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```powershell
 cd frontend
 npm install
+copy .env.example .env
 npm run dev
 ```
 
@@ -122,8 +133,7 @@ Open `http://localhost:5173` in your browser.
 ### 3. Run Automated Tests
 
 ```powershell
-cd backend
-.\.venv\Scripts\python.exe -m pytest -v
+.\backend\.venv\Scripts\python.exe -m pytest backend\tests\test_api.py backend\tests\test_ai_resilience.py -v
 ```
 
 ---
@@ -133,27 +143,39 @@ cd backend
 | Variable | Location | Description |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | `backend/.env` | Secret Google Gemini API key (never exposed to frontend) |
-| `GEMINI_MODEL` | `backend/.env` | Supported Gemini model (default: `gemini-2.5-flash`) |
-| `DATABASE_URL` | `backend/.env` | SQLite connection string (default: `sqlite:///./deadlinepilot.db`) |
+| `GEMINI_MODEL` | `backend/.env` | Supported Gemini model (default: `gemini-3.5-flash-lite`) |
+| `FALLBACK_AI_PROVIDER` | `backend/.env` | Optional secondary OpenAI-compatible provider name |
+| `FALLBACK_AI_API_KEY` | `backend/.env` | Optional secondary AI provider API key |
+| `FALLBACK_AI_MODEL` | `backend/.env` | Optional secondary model (e.g. `gpt-4o-mini`) |
+| `FALLBACK_AI_BASE_URL` | `backend/.env` | OpenAI-compatible base URL (default: `https://api.openai.com/v1`) |
+| `AI_CACHE_TTL_SECONDS` | `backend/.env` | In-memory cache TTL in seconds (default: `1800`) |
+| `SUPABASE_URL` | `backend/.env` | Supabase Project URL for backend JWT verification |
+| `SUPABASE_PUBLISHABLE_KEY` | `backend/.env` | Supabase anon/publishable key (never service-role key) |
+| `DATABASE_URL` | `backend/.env` | SQLite or PostgreSQL URL (default: `sqlite:///./deadlinepilot.db`) |
 | `CORS_ORIGINS` | `backend/.env` | Comma-separated allowed frontend origins |
-| `AGENT_MAX_RETRIES` | `backend/.env` | Retry attempts for Gemini API calls (default: `2`) |
-| `VITE_API_BASE_URL` | `frontend/.env` | Backend URL in production (blank in dev for Vite proxy) |
+| `AGENT_MAX_RETRIES` | `backend/.env` | Bounded retry attempts for transient API calls (default: `2`) |
+| `VITE_API_BASE_URL` | `frontend/.env` | Deployed backend URL in production (blank in dev for Vite proxy) |
+| `VITE_SUPABASE_URL` | `frontend/.env` | Supabase Project URL for client auth |
+| `VITE_SUPABASE_ANON_KEY` | `frontend/.env` | Supabase public anon/publishable key |
 
 ---
 
-## Deployment Guide
+## Deployment Guide (Render)
 
-### Backend on Render
-1. Create a new **Web Service** pointing to `backend/`.
+You can deploy directly via the included [render.yaml](render.yaml) Blueprint or configure the two services manually:
+
+### 1. Backend on Render (Web Service)
+1. Root Directory: `backend`
 2. Build Command: `pip install -r requirements.txt`
 3. Start Command: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-4. Add environment variables (`GEMINI_API_KEY`, `GEMINI_MODEL`, `CORS_ORIGINS`).
-5. Attach a **Render Persistent Disk** mounted at `/data` and set `DATABASE_URL=sqlite:////data/deadlinepilot.db` so SQLite state persists across restarts.
+4. Environment Variables: `GEMINI_API_KEY`, `GEMINI_MODEL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `CORS_ORIGINS` (set to your deployed frontend URL).
+5. **Persistent SQLite Storage Requirement:** Render's container filesystem is ephemeral across deploys/restarts. Attach a **Render Persistent Disk** mounted at `/data` and set `DATABASE_URL=sqlite:////data/deadlinepilot.db` (or configure an external PostgreSQL `DATABASE_URL`).
 
-### Frontend on Vercel
-1. Import the repository and set Root Directory to `frontend`.
-2. Build Command: `npm run build` | Output Directory: `dist`.
-3. Set `VITE_API_BASE_URL` to your Render backend URL.
+### 2. Frontend on Render (Static Site)
+1. Root Directory: `frontend`
+2. Build Command: `npm install && npm run build` | Publish Directory: `dist`
+3. Rewrite Rule (for React Router SPA routes): `/*` → `/index.html` (`Rewrite`)
+4. Environment Variables: `VITE_API_BASE_URL` (your deployed Render backend URL), `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`.
 
 ---
 

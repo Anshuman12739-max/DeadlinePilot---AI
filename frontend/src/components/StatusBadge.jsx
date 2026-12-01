@@ -1,4 +1,4 @@
-import { CheckCircle2, Clock, Loader2, XCircle, AlertTriangle, PauseCircle } from "lucide-react";
+import { CheckCircle2, Clock, Loader2, XCircle, AlertTriangle, PauseCircle, RotateCw, ShieldAlert } from "lucide-react";
 
 const STATUS_STYLES = {
   PENDING: {
@@ -42,6 +42,15 @@ const STATUS_STYLES = {
   INFO: {
     cls: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
     icon: AlertTriangle,
+  },
+  RETRYING: {
+    cls: "bg-amber-500/15 text-amber-300 border-amber-500/35",
+    icon: RotateCw,
+    spin: true,
+  },
+  FALLBACK: {
+    cls: "bg-violet-500/15 text-violet-300 border-violet-500/35",
+    icon: ShieldAlert,
   },
 };
 

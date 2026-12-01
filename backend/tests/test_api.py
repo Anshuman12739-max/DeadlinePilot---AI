@@ -15,8 +15,9 @@ if str(BACKEND_DIR) not in sys.path:
 TEST_DB_PATH = BACKEND_DIR / "test_deadlinepilot.db"
 os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB_PATH.as_posix()}"
 
+from auth import AuthenticatedUser, get_current_user  # noqa: E402
 from config import settings  # noqa: E402
-from database import Base, engine, SessionLocal  # noqa: E402
+from database import Base, engine  # noqa: E402
 from main import app  # noqa: E402
 from tools import (  # noqa: E402
     calculate_available_days,
@@ -27,11 +28,17 @@ from tools import (  # noqa: E402
 )
 
 
+USER_A = AuthenticatedUser(id="user-a-uuid", email="alice@example.com", full_name="Alice")
+USER_B = AuthenticatedUser(id="user-b-uuid", email="bob@example.com", full_name="Bob")
+
+
 @pytest.fixture(autouse=True)
 def clean_db():
+    app.dependency_overrides.clear()
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     yield
+    app.dependency_overrides.clear()
     Base.metadata.drop_all(bind=engine)
     if TEST_DB_PATH.exists():
         try:
@@ -48,6 +55,19 @@ def test_health_endpoint():
         assert data["status"] == "ok"
         assert data["database_connected"] is True
         assert data["team"] == "NeuroNova"
+
+
+def test_protected_routes_require_authentication():
+    with TestClient(app) as client:
+        assert client.get("/api/goals").status_code == 401
+        assert client.get("/api/tasks").status_code == 401
+        assert client.get("/api/history").status_code == 401
+        assert client.get("/api/agent/activity").status_code == 401
+        assert client.get("/api/auth/me").status_code == 401
+        assert (
+            client.post("/api/agent/plan", json={"goal_prompt": "Study Python in 5 days"}).status_code
+            == 401
+        )
 
 
 def test_schedule_calculator_tools():
@@ -84,11 +104,11 @@ def test_schedule_calculator_tools():
     assert rem["slack_hours"] == 6.0
 
 
-def test_approve_persist_update_and_history():
+def test_approve_persist_update_history_and_user_isolation():
     deadline = (date.today() + timedelta(days=5)).isoformat()
+    app.dependency_overrides[get_current_user] = lambda: USER_A
 
     with TestClient(app) as client:
-        # 1. Approve editable plan
         approve_payload = {
             "goal_prompt": "Python exam in 5 days, 3 hours/day",
             "title": "Python Exam Prep",
@@ -127,7 +147,6 @@ def test_approve_persist_update_and_history():
         task1_id = goal["tasks"][0]["id"]
         task2_id = goal["tasks"][1]["id"]
 
-        # 2. Mark task 1 DONE and task 2 FAILED
         patch1 = client.patch(f"/api/tasks/{task1_id}", json={"status": "DONE"})
         assert patch1.status_code == 200
         assert patch1.json()["status"] == "DONE"
@@ -139,7 +158,6 @@ def test_approve_persist_update_and_history():
         assert patch2.status_code == 200
         assert patch2.json()["status"] == "FAILED"
 
-        # 3. Verify activity trace & history recorded real operations
         act = client.get(f"/api/agent/activity?goal_id={goal['id']}")
         assert act.status_code == 200
         activities = act.json()["activities"]
@@ -151,17 +169,44 @@ def test_approve_persist_update_and_history():
         assert hist.status_code == 200
         assert len(hist.json()["goals"]) == 1
 
+        # Switch to User B -> User A's goals, tasks, activity & history must be isolated
+        app.dependency_overrides[get_current_user] = lambda: USER_B
+        assert client.get("/api/goals").json() == []
+        assert client.get("/api/tasks").json() == []
+        assert client.get("/api/history").json()["goals"] == []
+        assert client.get(f"/api/goals/{goal['id']}").status_code == 404
+        assert client.patch(f"/api/tasks/{task1_id}", json={"status": "PENDING"}).status_code == 404
+
+        # Switch back to User A -> verify Progress Analyzer & Custom Weekly Schedule endpoints
+        app.dependency_overrides[get_current_user] = lambda: USER_A
+        prog = client.get(f"/api/agent/progress?goal_id={goal['id']}")
+        assert prog.status_code == 200
+        assert prog.json()["completed_tasks"] == 1
+        assert prog.json()["failed_tasks"] == 1
+
+        sched = client.post(
+            "/api/schedule/calculate",
+            json={
+                "goal_id": goal["id"],
+                "availability": [
+                    {"day": "Monday", "hours": 2},
+                    {"day": "Tuesday", "hours": 3},
+                ],
+            },
+        )
+        assert sched.status_code == 200
+        assert sched.json()["total_available_hours"] == 5.0
+
 
 def test_invalid_input_and_missing_api_key_handling():
     original_key = settings.gemini_api_key
+    app.dependency_overrides[get_current_user] = lambda: USER_A
     try:
         settings.gemini_api_key = ""
         with TestClient(app) as client:
-            # Empty prompt rejected by Pydantic
             empty_res = client.post("/api/agent/plan", json={"goal_prompt": "  "})
             assert empty_res.status_code == 422
 
-            # Valid prompt without API key fails cleanly with 503 (never mocked!)
             no_key_res = client.post(
                 "/api/agent/plan",
                 json={"goal_prompt": "Study Python in 5 days for 3 hours daily"},
@@ -170,4 +215,3 @@ def test_invalid_input_and_missing_api_key_handling():
             assert "GEMINI_API_KEY" in no_key_res.json()["detail"]
     finally:
         settings.gemini_api_key = original_key
-

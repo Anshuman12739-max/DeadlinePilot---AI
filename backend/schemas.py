@@ -37,6 +37,15 @@ class PlannedTaskItem(BaseModel):
     priority: TaskPriority = "MEDIUM"
     status: TaskStatus = "PENDING"
 
+    @field_validator("dependencies", mode="before")
+    @classmethod
+    def coerce_dependencies_to_strings(cls, v: Any) -> list[str]:
+        if v is None:
+            return []
+        if isinstance(v, list):
+            return [str(item).strip() for item in v if item is not None and str(item).strip()]
+        return [str(v).strip()] if str(v).strip() else []
+
 
 class DraftPlan(BaseModel):
     title: str = Field(..., min_length=1, max_length=255)
@@ -152,6 +161,7 @@ class ReplanRequest(BaseModel):
     failed_task_id: Optional[str] = None
     new_deadline: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     new_daily_study_hours: Optional[float] = Field(default=None, gt=0, le=18)
+    preview: bool = Field(default=False, description="If true, propose changes without writing to SQLite until approved")
 
     @field_validator("reason")
     @classmethod
@@ -165,10 +175,62 @@ class ReplanRequest(BaseModel):
 class ReplanResponse(BaseModel):
     run_id: str
     goal_id: str
+    applied: bool = True
     explanation: str
     preserved_tasks_count: int
     adjusted_tasks_count: int
-    goal: GoalOut
+    proposed_tasks: list[PlannedTaskItem] = Field(default_factory=list)
+    goal: Optional[GoalOut] = None
+
+
+# ---------------------------------------------------------------------------
+# AI Study Assistant & Custom Weekly Schedule Schemas
+# ---------------------------------------------------------------------------
+
+AssistantMode = Literal["explain", "notes", "questions", "revision", "summarize"]
+
+
+class StudyAssistantRequest(BaseModel):
+    prompt: str = Field(..., min_length=3, max_length=4000)
+    mode: AssistantMode = "explain"
+    subject: Optional[str] = Field(default=None, max_length=120)
+    difficulty: Optional[str] = Field(default="Intermediate", max_length=40)
+    study_material: Optional[str] = Field(default=None, max_length=8000)
+
+    @field_validator("prompt")
+    @classmethod
+    def check_prompt(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 3:
+            raise ValueError("Please enter a study question or topic.")
+        return cleaned
+
+
+class PracticeQuestion(BaseModel):
+    question: str
+    hint: str = ""
+    answer: str = ""
+
+
+class StudyAssistantResponse(BaseModel):
+    mode: AssistantMode
+    title: str
+    explanation: str
+    code_example: Optional[str] = None
+    code_output_explanation: Optional[str] = None
+    key_notes: list[str] = Field(default_factory=list)
+    practice_questions: list[PracticeQuestion] = Field(default_factory=list)
+    model_used: str = ""
+
+
+class DayAvailability(BaseModel):
+    day: str
+    hours: float = Field(..., ge=0, le=18)
+
+
+class CustomWeeklyScheduleRequest(BaseModel):
+    goal_id: Optional[str] = None
+    availability: list[DayAvailability] = Field(..., min_length=1)
 
 
 class StopRequest(BaseModel):

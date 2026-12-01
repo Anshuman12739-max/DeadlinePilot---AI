@@ -15,13 +15,18 @@ from agent import (
     plan_goal,
     register_stop_event,
     replan_goal,
+    run_study_assistant,
     trigger_stop,
+    verify_gemini_connection,
 )
-from config import settings
+from ai_service import ai_cache, is_any_ai_provider_configured, sanitize_error_message
+from auth import AuthenticatedUser, get_current_user
+from config import settings, sync_env_if_changed
 from database import get_db, init_db
 from models import AgentActivity, AgentRun, Goal, ReplanningHistory, Task
 from schemas import (
     ApprovePlanRequest,
+    CustomWeeklyScheduleRequest,
     ExecuteRequest,
     ExecuteResponse,
     GoalOut,
@@ -31,12 +36,16 @@ from schemas import (
     ReplanRequest,
     ReplanResponse,
     StopRequest,
+    StudyAssistantRequest,
+    StudyAssistantResponse,
     TaskCreate,
     TaskOut,
     TaskUpdate,
 )
 from tools import (
+    analyze_progress,
     dispatch_tool,
+    iso_utc,
     log_activity,
     serialize_goal,
     serialize_task,
@@ -75,23 +84,27 @@ def _safe_json_loads(raw: Optional[str], fallback=None):
 
 
 # ---------------------------------------------------------------------------
-# Health Check
+# Health & Auth Info
 # ---------------------------------------------------------------------------
 
 @app.get("/health")
 def health_check(db: Session = Depends(get_db)):
+    sync_env_if_changed()
     try:
         goals_count = db.query(Goal).count()
         tasks_count = db.query(Task).count()
         db_ok = True
     except Exception as exc:
-        db_ok = False
-        goals_count = 0
-        tasks_count = 0
         raise HTTPException(status_code=503, detail=f"Database error: {exc}")
 
     api_key_configured = bool(
         settings.gemini_api_key and settings.gemini_api_key != "your_gemini_api_key_here"
+    )
+    fallback_configured = bool(
+        (settings.fallback_ai_api_key or "").strip() and (settings.fallback_ai_model or "").strip()
+    )
+    supabase_configured = bool(
+        settings.supabase_url and settings.supabase_publishable_key
     )
     return {
         "status": "ok" if db_ok else "degraded",
@@ -99,6 +112,11 @@ def health_check(db: Session = Depends(get_db)):
         "team": "NeuroNova",
         "model": settings.gemini_model,
         "gemini_configured": api_key_configured,
+        "fallback_provider_configured": fallback_configured,
+        "fallback_provider": (settings.fallback_ai_provider or "").strip() or None if fallback_configured else None,
+        "cache_entries": ai_cache.size(),
+        "supabase_auth_configured": supabase_configured,
+        "database_backend": "sqlite" if settings.database_url.startswith("sqlite") else "postgresql",
         "database_connected": db_ok,
         "goals_count": goals_count,
         "tasks_count": tasks_count,
@@ -106,31 +124,45 @@ def health_check(db: Session = Depends(get_db)):
     }
 
 
+@app.get("/api/auth/me")
+def get_me(current_user: AuthenticatedUser = Depends(get_current_user)):
+    return current_user.model_dump()
+
+
 # ---------------------------------------------------------------------------
-# AI Agent Endpoints: Plan, Approve, Execute, Replan, Stop, Activity
+# AI Agent Endpoints (Protected + User-Isolated)
 # ---------------------------------------------------------------------------
 
 @app.post("/api/agent/plan", response_model=PlanResponse)
-def agent_plan(req: PlanRequest, db: Session = Depends(get_db)):
+def agent_plan(
+    req: PlanRequest,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     try:
-        return plan_goal(db, req.goal_prompt, req.clarification_answers)
+        return plan_goal(db, req.goal_prompt, req.clarification_answers, user_id=current_user.id)
     except AgentConfigError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail=sanitize_error_message(exc))
     except AgentExecutionError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+        raise HTTPException(status_code=getattr(exc, "http_status", 502), detail=sanitize_error_message(exc))
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=sanitize_error_message(exc))
 
 
 @app.post("/api/agent/approve", response_model=GoalOut)
-def approve_plan(req: ApprovePlanRequest, db: Session = Depends(get_db)):
-    """Persist a user-approved (and optionally edited) plan into SQLite."""
+def approve_plan(
+    req: ApprovePlanRequest,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Persist a user-approved (and optionally edited) plan into SQLite scoped to current user."""
     try:
         date.fromisoformat(req.deadline)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid deadline date: {exc}")
 
     goal = Goal(
+        user_id=current_user.id,
         title=req.title.strip(),
         description=req.description.strip(),
         raw_prompt=req.goal_prompt.strip() or req.title.strip(),
@@ -144,6 +176,7 @@ def approve_plan(req: ApprovePlanRequest, db: Session = Depends(get_db)):
     db.refresh(goal)
 
     run = AgentRun(
+        user_id=current_user.id,
         goal_id=goal.id,
         run_type="PLAN",
         status="COMPLETED",
@@ -172,6 +205,7 @@ def approve_plan(req: ApprovePlanRequest, db: Session = Depends(get_db)):
             run_id=run.id,
             goal_id=goal.id,
             step_number=idx,
+            user_id=current_user.id,
             step_label=f"SQLite Database saved task {idx}: {t.title}",
         )
         if not res.get("ok"):
@@ -179,6 +213,7 @@ def approve_plan(req: ApprovePlanRequest, db: Session = Depends(get_db)):
 
     log_activity(
         db,
+        user_id=current_user.id,
         run_id=run.id,
         goal_id=goal.id,
         step_number=len(req.tasks) + 1,
@@ -192,20 +227,34 @@ def approve_plan(req: ApprovePlanRequest, db: Session = Depends(get_db)):
 
 
 @app.post("/api/agent/execute", response_model=ExecuteResponse)
-def agent_execute(req: ExecuteRequest, db: Session = Depends(get_db)):
-    goal = db.query(Goal).filter(Goal.id == req.goal_id).first()
+def agent_execute(
+    req: ExecuteRequest,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    sync_env_if_changed()
+    goal = (
+        db.query(Goal)
+        .filter(Goal.id == req.goal_id, Goal.user_id == current_user.id)
+        .first()
+    )
     if not goal:
         raise HTTPException(status_code=404, detail=f"Goal '{req.goal_id}' not found.")
 
-    if not settings.gemini_api_key or settings.gemini_api_key == "your_gemini_api_key_here":
+    if not is_any_ai_provider_configured():
         raise HTTPException(
             status_code=503,
-            detail="GEMINI_API_KEY is not configured in backend/.env. Cannot run autonomous execution.",
+            detail="No AI provider is configured in backend/.env. Set GEMINI_API_KEY or fallback AI credentials.",
         )
 
     active_run = (
         db.query(AgentRun)
-        .filter(AgentRun.goal_id == goal.id, AgentRun.run_type == "EXECUTE", AgentRun.status == "RUNNING")
+        .filter(
+            AgentRun.goal_id == goal.id,
+            AgentRun.user_id == current_user.id,
+            AgentRun.run_type == "EXECUTE",
+            AgentRun.status == "RUNNING",
+        )
         .first()
     )
     if active_run:
@@ -216,7 +265,11 @@ def agent_execute(req: ExecuteRequest, db: Session = Depends(get_db)):
             message="Execution is already running for this goal.",
         )
 
-    pending_count = db.query(Task).filter(Task.goal_id == goal.id, Task.status == "PENDING").count()
+    pending_count = (
+        db.query(Task)
+        .filter(Task.goal_id == goal.id, Task.user_id == current_user.id, Task.status == "PENDING")
+        .count()
+    )
     if pending_count == 0:
         raise HTTPException(
             status_code=400,
@@ -224,6 +277,7 @@ def agent_execute(req: ExecuteRequest, db: Session = Depends(get_db)):
         )
 
     run = AgentRun(
+        user_id=current_user.id,
         goal_id=goal.id,
         run_type="EXECUTE",
         status="RUNNING",
@@ -250,34 +304,145 @@ def agent_execute(req: ExecuteRequest, db: Session = Depends(get_db)):
 
 
 @app.post("/api/agent/replan", response_model=ReplanResponse)
-def agent_replan(req: ReplanRequest, db: Session = Depends(get_db)):
+def agent_replan(
+    req: ReplanRequest,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     try:
-        return replan_goal(db, req)
+        return replan_goal(db, req, user_id=current_user.id)
     except AgentConfigError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        raise HTTPException(status_code=503, detail=sanitize_error_message(exc))
     except AgentExecutionError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+        raise HTTPException(status_code=getattr(exc, "http_status", 502), detail=sanitize_error_message(exc))
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        raise HTTPException(status_code=404, detail=sanitize_error_message(exc))
+
+
+@app.post("/api/agent/verify")
+def verify_ai_connection(current_user: AuthenticatedUser = Depends(get_current_user)):
+    """Verify real Gemini API connectivity without exposing secret keys."""
+    return verify_gemini_connection()
+
+
+@app.get("/api/agent/progress")
+def get_progress_analysis(
+    goal_id: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    return analyze_progress(db=db, user_id=current_user.id, goal_id=goal_id)
+
+
+@app.post("/api/assistant/ask", response_model=StudyAssistantResponse)
+def assistant_ask(
+    req: StudyAssistantRequest,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        return run_study_assistant(db, req, user_id=current_user.id)
+    except AgentConfigError as exc:
+        raise HTTPException(status_code=503, detail=sanitize_error_message(exc))
+    except AgentExecutionError as exc:
+        raise HTTPException(status_code=getattr(exc, "http_status", 502), detail=sanitize_error_message(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Study Assistant failed cleanly: {sanitize_error_message(exc)}")
+
+
+@app.post("/api/schedule/calculate")
+def calculate_custom_weekly_schedule(
+    req: CustomWeeklyScheduleRequest,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Distribute user's pending tasks across custom per-day availability hours."""
+    q = db.query(Task).filter(Task.user_id == current_user.id, Task.status.in_(["PENDING", "RUNNING", "FAILED"]))
+    if req.goal_id:
+        q = q.filter(Task.goal_id == req.goal_id)
+    pending = q.order_by(Task.expected_completion_date.asc(), Task.sequence.asc()).all()
+
+    task_pool = [
+        {
+            "id": t.id,
+            "title": t.title,
+            "remaining_hours": float(t.estimated_hours or 1.0),
+            "priority": t.priority,
+            "status": t.status,
+        }
+        for t in pending
+    ]
+
+    schedule_days = []
+    idx = 0
+    for slot in req.availability:
+        cap = float(slot.hours)
+        used = 0.0
+        assigned = []
+        while idx < len(task_pool) and cap - used > 1e-6:
+            curr = task_pool[idx]
+            alloc = min(curr["remaining_hours"], cap - used)
+            assigned.append(
+                {
+                    "task_id": curr["id"],
+                    "title": curr["title"],
+                    "allocated_hours": round(alloc, 2),
+                    "priority": curr["priority"],
+                    "status": curr["status"],
+                }
+            )
+            used = round(used + alloc, 2)
+            curr["remaining_hours"] = round(curr["remaining_hours"] - alloc, 2)
+            if curr["remaining_hours"] <= 1e-6:
+                idx += 1
+
+        schedule_days.append(
+            {
+                "day": slot.day,
+                "available_hours": cap,
+                "allocated_hours": used,
+                "tasks": assigned,
+            }
+        )
+
+    total_available = round(sum(s.hours for s in req.availability), 2)
+    total_allocated = round(sum(d["allocated_hours"] for d in schedule_days), 2)
+    return {
+        "days": schedule_days,
+        "total_available_hours": total_available,
+        "total_allocated_hours": total_allocated,
+        "unassigned_tasks": [t for t in task_pool[idx:] if t["remaining_hours"] > 0],
+    }
 
 
 @app.post("/api/agent/stop")
-def agent_stop(req: StopRequest, db: Session = Depends(get_db)):
-    stopped_keys = trigger_stop(run_id=req.run_id, goal_id=req.goal_id)
-
-    # Also update any RUNNING AgentRun rows in DB
-    q = db.query(AgentRun).filter(AgentRun.status == "RUNNING")
+def agent_stop(
+    req: StopRequest,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    q = db.query(AgentRun).filter(
+        AgentRun.status == "RUNNING",
+        AgentRun.user_id == current_user.id,
+    )
     if req.run_id:
         q = q.filter(AgentRun.id == req.run_id)
     if req.goal_id:
         q = q.filter(AgentRun.goal_id == req.goal_id)
     runs = q.all()
+
+    stopped_keys: list[str] = []
     for r in runs:
+        stopped_keys.extend(trigger_stop(run_id=r.id, goal_id=r.goal_id))
         r.status = "STOPPED"
         r.current_step = "Stop requested by user"
         r.completed_at = datetime.now(timezone.utc)
         if r.goal_id:
-            g = db.query(Goal).filter(Goal.id == r.goal_id).first()
+            g = (
+                db.query(Goal)
+                .filter(Goal.id == r.goal_id, Goal.user_id == current_user.id)
+                .first()
+            )
             if g and g.status == "IN_PROGRESS":
                 g.status = "STOPPED"
     db.commit()
@@ -296,9 +461,10 @@ def get_agent_activity(
     run_id: Optional[str] = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    act_q = db.query(AgentActivity)
-    run_q = db.query(AgentRun)
+    act_q = db.query(AgentActivity).filter(AgentActivity.user_id == current_user.id)
+    run_q = db.query(AgentRun).filter(AgentRun.user_id == current_user.id)
     if goal_id:
         act_q = act_q.filter(AgentActivity.goal_id == goal_id)
         run_q = run_q.filter(AgentRun.goal_id == goal_id)
@@ -306,7 +472,11 @@ def get_agent_activity(
         act_q = act_q.filter(AgentActivity.run_id == run_id)
         run_q = run_q.filter(AgentRun.id == run_id)
 
-    activities = act_q.order_by(AgentActivity.created_at.desc(), AgentActivity.step_number.desc()).limit(limit).all()
+    activities = (
+        act_q.order_by(AgentActivity.created_at.desc(), AgentActivity.step_number.desc())
+        .limit(limit)
+        .all()
+    )
     runs = run_q.order_by(AgentRun.started_at.desc()).limit(20).all()
 
     return {
@@ -320,8 +490,8 @@ def get_agent_activity(
                 "current_task_id": r.current_task_id,
                 "summary": r.summary,
                 "error_message": r.error_message,
-                "started_at": r.started_at.isoformat() if r.started_at else None,
-                "completed_at": r.completed_at.isoformat() if r.completed_at else None,
+                "started_at": iso_utc(r.started_at),
+                "completed_at": iso_utc(r.completed_at),
             }
             for r in runs
         ],
@@ -338,7 +508,7 @@ def get_agent_activity(
                 "duration_ms": a.duration_ms,
                 "status": a.status,
                 "error_message": a.error_message,
-                "created_at": a.created_at.isoformat() if a.created_at else None,
+                "created_at": iso_utc(a.created_at),
             }
             for a in reversed(activities)
         ],
@@ -346,26 +516,50 @@ def get_agent_activity(
 
 
 # ---------------------------------------------------------------------------
-# Goals & Tasks CRUD Endpoints
+# Goals & Tasks CRUD Endpoints (User-Isolated)
 # ---------------------------------------------------------------------------
 
 @app.get("/api/goals", response_model=list[GoalOut])
-def list_goals(db: Session = Depends(get_db)):
-    goals = db.query(Goal).order_by(Goal.created_at.desc()).all()
+def list_goals(
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    goals = (
+        db.query(Goal)
+        .filter(Goal.user_id == current_user.id)
+        .order_by(Goal.created_at.desc())
+        .all()
+    )
     return [serialize_goal(g) for g in goals]
 
 
 @app.get("/api/goals/{goal_id}", response_model=GoalOut)
-def get_goal(goal_id: str, db: Session = Depends(get_db)):
-    goal = db.query(Goal).filter(Goal.id == goal_id).first()
+def get_goal(
+    goal_id: str,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    goal = (
+        db.query(Goal)
+        .filter(Goal.id == goal_id, Goal.user_id == current_user.id)
+        .first()
+    )
     if not goal:
         raise HTTPException(status_code=404, detail=f"Goal '{goal_id}' not found.")
     return serialize_goal(goal)
 
 
 @app.delete("/api/goals/{goal_id}")
-def delete_goal(goal_id: str, db: Session = Depends(get_db)):
-    goal = db.query(Goal).filter(Goal.id == goal_id).first()
+def delete_goal(
+    goal_id: str,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    goal = (
+        db.query(Goal)
+        .filter(Goal.id == goal_id, Goal.user_id == current_user.id)
+        .first()
+    )
     if not goal:
         raise HTTPException(status_code=404, detail=f"Goal '{goal_id}' not found.")
     trigger_stop(goal_id=goal_id)
@@ -379,8 +573,9 @@ def list_tasks(
     goal_id: Optional[str] = Query(default=None),
     status: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    q = db.query(Task)
+    q = db.query(Task).filter(Task.user_id == current_user.id)
     if goal_id:
         q = q.filter(Task.goal_id == goal_id)
     if status:
@@ -393,8 +588,16 @@ def list_tasks(
 
 
 @app.post("/api/tasks", response_model=TaskOut, status_code=201)
-def create_manual_task(req: TaskCreate, db: Session = Depends(get_db)):
-    goal = db.query(Goal).filter(Goal.id == req.goal_id).first()
+def create_manual_task(
+    req: TaskCreate,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    goal = (
+        db.query(Goal)
+        .filter(Goal.id == req.goal_id, Goal.user_id == current_user.id)
+        .first()
+    )
     if not goal:
         raise HTTPException(status_code=404, detail=f"Goal '{req.goal_id}' not found.")
     res = dispatch_tool(
@@ -404,6 +607,7 @@ def create_manual_task(req: TaskCreate, db: Session = Depends(get_db)):
         run_id=None,
         goal_id=req.goal_id,
         step_number=1,
+        user_id=current_user.id,
         step_label=f"Manual task added: {req.title}",
     )
     if not res.get("ok"):
@@ -412,8 +616,17 @@ def create_manual_task(req: TaskCreate, db: Session = Depends(get_db)):
 
 
 @app.patch("/api/tasks/{task_id}", response_model=TaskOut)
-def patch_task(task_id: str, req: TaskUpdate, db: Session = Depends(get_db)):
-    task = db.query(Task).filter(Task.id == task_id).first()
+def patch_task(
+    task_id: str,
+    req: TaskUpdate,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    task = (
+        db.query(Task)
+        .filter(Task.id == task_id, Task.user_id == current_user.id)
+        .first()
+    )
     if not task:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.")
 
@@ -430,6 +643,7 @@ def patch_task(task_id: str, req: TaskUpdate, db: Session = Depends(get_db)):
             run_id=None,
             goal_id=task.goal_id,
             step_number=1,
+            user_id=current_user.id,
             step_label=f"User edited task '{task.title}'",
         )
         if not res.get("ok"):
@@ -449,6 +663,7 @@ def patch_task(task_id: str, req: TaskUpdate, db: Session = Depends(get_db)):
             run_id=None,
             goal_id=task.goal_id,
             step_number=1,
+            user_id=current_user.id,
             step_label=f"Task '{task.title}' marked {target_status}",
         )
         if not res.get("ok"):
@@ -459,8 +674,16 @@ def patch_task(task_id: str, req: TaskUpdate, db: Session = Depends(get_db)):
 
 
 @app.delete("/api/tasks/{task_id}")
-def delete_task(task_id: str, db: Session = Depends(get_db)):
-    task = db.query(Task).filter(Task.id == task_id).first()
+def delete_task(
+    task_id: str,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    task = (
+        db.query(Task)
+        .filter(Task.id == task_id, Task.user_id == current_user.id)
+        .first()
+    )
     if not task:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.")
     goal_id = task.goal_id
@@ -469,6 +692,7 @@ def delete_task(task_id: str, db: Session = Depends(get_db)):
     db.commit()
     log_activity(
         db,
+        user_id=current_user.id,
         run_id=None,
         goal_id=goal_id,
         step_number=1,
@@ -480,14 +704,33 @@ def delete_task(task_id: str, db: Session = Depends(get_db)):
 
 
 # ---------------------------------------------------------------------------
-# History Endpoint
+# History Endpoint (User-Isolated)
 # ---------------------------------------------------------------------------
 
 @app.get("/api/history", response_model=HistoryOut)
-def get_history(db: Session = Depends(get_db)):
-    goals = db.query(Goal).order_by(Goal.created_at.desc()).all()
-    replans = db.query(ReplanningHistory).order_by(ReplanningHistory.created_at.desc()).all()
-    runs = db.query(AgentRun).order_by(AgentRun.started_at.desc()).limit(50).all()
+def get_history(
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    goals = (
+        db.query(Goal)
+        .filter(Goal.user_id == current_user.id)
+        .order_by(Goal.created_at.desc())
+        .all()
+    )
+    replans = (
+        db.query(ReplanningHistory)
+        .filter(ReplanningHistory.user_id == current_user.id)
+        .order_by(ReplanningHistory.created_at.desc())
+        .all()
+    )
+    runs = (
+        db.query(AgentRun)
+        .filter(AgentRun.user_id == current_user.id)
+        .order_by(AgentRun.started_at.desc())
+        .limit(50)
+        .all()
+    )
 
     return {
         "goals": [serialize_goal(g) for g in goals],
@@ -500,7 +743,7 @@ def get_history(db: Session = Depends(get_db)):
                 "explanation": r.explanation,
                 "preserved_task_ids": _safe_json_loads(r.preserved_task_ids, []),
                 "adjusted_task_ids": _safe_json_loads(r.adjusted_task_ids, []),
-                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "created_at": iso_utc(r.created_at),
             }
             for r in replans
         ],
@@ -514,10 +757,9 @@ def get_history(db: Session = Depends(get_db)):
                 "current_task_id": run.current_task_id,
                 "summary": run.summary,
                 "error_message": run.error_message,
-                "started_at": run.started_at.isoformat() if run.started_at else None,
-                "completed_at": run.completed_at.isoformat() if run.completed_at else None,
+                "started_at": iso_utc(run.started_at),
+                "completed_at": iso_utc(run.completed_at),
             }
             for run in runs
         ],
     }
-

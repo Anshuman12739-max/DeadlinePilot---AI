@@ -1,10 +1,21 @@
+import { supabase } from "../lib/supabase";
+
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
 
-async function request(path, options = {}) {
+async function getAuthHeaders() {
+  if (!supabase) return {};
+  const { data } = await supabase.auth.getSession();
+  const token = data?.session?.access_token;
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+async function request(path, options = {}, requiresAuth = true) {
   const url = `${API_BASE}${path}`;
+  const authHeaders = requiresAuth ? await getAuthHeaders() : {};
   const config = {
     headers: {
       "Content-Type": "application/json",
+      ...authHeaders,
       ...(options.headers || {}),
     },
     ...options,
@@ -33,7 +44,21 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  getHealth: () => request("/health"),
+  getHealth: () => request("/health", {}, false),
+  getMe: () => request("/api/auth/me"),
+  verifyAI: () => request("/api/agent/verify", { method: "POST" }),
+  getProgress: (goalId) =>
+    request(`/api/agent/progress${goalId ? `?goal_id=${encodeURIComponent(goalId)}` : ""}`),
+  askAssistant: (payload) =>
+    request("/api/assistant/ask", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  calculateWeeklySchedule: (payload) =>
+    request("/api/schedule/calculate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   // Agent endpoints
   planGoal: (goalPrompt, clarificationAnswers = null) =>
@@ -107,4 +132,3 @@ export const api = {
   // History
   getHistory: () => request("/api/history"),
 };
-

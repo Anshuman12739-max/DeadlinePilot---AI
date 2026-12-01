@@ -27,6 +27,7 @@ class Goal(Base):
     __tablename__ = "goals"
 
     id = Column(String(36), primary_key=True, default=new_uuid)
+    user_id = Column(String(64), nullable=True, index=True)
     title = Column(String(255), nullable=False)
     description = Column(Text, nullable=False, default="")
     raw_prompt = Column(Text, nullable=False, default="")
@@ -65,6 +66,7 @@ class Task(Base):
     __tablename__ = "tasks"
 
     id = Column(String(36), primary_key=True, default=new_uuid)
+    user_id = Column(String(64), nullable=True, index=True)
     goal_id = Column(String(36), ForeignKey("goals.id", ondelete="CASCADE"), nullable=False, index=True)
     title = Column(String(255), nullable=False)
     description = Column(Text, nullable=False, default="")
@@ -86,6 +88,7 @@ class AgentRun(Base):
     __tablename__ = "agent_runs"
 
     id = Column(String(36), primary_key=True, default=new_uuid)
+    user_id = Column(String(64), nullable=True, index=True)
     goal_id = Column(String(36), ForeignKey("goals.id", ondelete="CASCADE"), nullable=True, index=True)
     run_type = Column(String(20), nullable=False)  # PLAN, EXECUTE, REPLAN
     status = Column(String(20), nullable=False, default="RUNNING")  # RUNNING, COMPLETED, FAILED, STOPPED
@@ -104,6 +107,7 @@ class AgentActivity(Base):
     __tablename__ = "agent_activity"
 
     id = Column(String(36), primary_key=True, default=new_uuid)
+    user_id = Column(String(64), nullable=True, index=True)
     run_id = Column(String(36), ForeignKey("agent_runs.id", ondelete="CASCADE"), nullable=True, index=True)
     goal_id = Column(String(36), ForeignKey("goals.id", ondelete="CASCADE"), nullable=True, index=True)
     step_number = Column(Integer, nullable=False, default=1)
@@ -124,6 +128,7 @@ class ReplanningHistory(Base):
     __tablename__ = "replanning_history"
 
     id = Column(String(36), primary_key=True, default=new_uuid)
+    user_id = Column(String(64), nullable=True, index=True)
     goal_id = Column(String(36), ForeignKey("goals.id", ondelete="CASCADE"), nullable=False, index=True)
     trigger_reason = Column(Text, nullable=False)
     failed_task_id = Column(String(36), nullable=True)

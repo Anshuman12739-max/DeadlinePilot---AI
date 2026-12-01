@@ -28,6 +28,14 @@ from schemas import (
 # Serialization Helpers
 # ---------------------------------------------------------------------------
 
+def iso_utc(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
 def serialize_task(task: Task) -> dict[str, Any]:
     try:
         deps = json.loads(task.dependencies or "[]")
@@ -48,8 +56,8 @@ def serialize_task(task: Task) -> dict[str, Any]:
         "status": task.status,
         "execution_output": task.execution_output,
         "error_message": task.error_message,
-        "created_at": task.created_at.isoformat() if task.created_at else None,
-        "updated_at": task.updated_at.isoformat() if task.updated_at else None,
+        "created_at": iso_utc(task.created_at),
+        "updated_at": iso_utc(task.updated_at),
     }
 
 
@@ -64,8 +72,8 @@ def serialize_goal(goal: Goal) -> dict[str, Any]:
         "priority": goal.priority,
         "status": goal.status,
         "final_summary": goal.final_summary,
-        "created_at": goal.created_at.isoformat() if goal.created_at else None,
-        "updated_at": goal.updated_at.isoformat() if goal.updated_at else None,
+        "created_at": iso_utc(goal.created_at),
+        "updated_at": iso_utc(goal.updated_at),
         "tasks": [serialize_task(t) for t in sorted(goal.tasks, key=lambda x: x.sequence)],
     }
 
@@ -77,6 +85,7 @@ def log_activity(
     goal_id: Optional[str],
     step_number: int,
     step_name: str,
+    user_id: Optional[str] = None,
     tool_name: Optional[str] = None,
     tool_input: Optional[Any] = None,
     tool_output: Optional[Any] = None,
@@ -86,6 +95,7 @@ def log_activity(
 ) -> AgentActivity:
     """Persist an agent or tool activity entry immediately for live trace polling."""
     activity = AgentActivity(
+        user_id=user_id,
         run_id=run_id,
         goal_id=goal_id,
         step_number=step_number,
@@ -146,9 +156,12 @@ class GetTaskHistoryToolArgs(BaseModel):
     goal_id: Optional[str] = None
 
 
-def create_task(db: Session, **kwargs) -> dict[str, Any]:
+def create_task(db: Session, user_id: Optional[str] = None, **kwargs) -> dict[str, Any]:
     args = CreateTaskToolArgs(**kwargs)
-    goal = db.query(Goal).filter(Goal.id == args.goal_id).first()
+    goal_q = db.query(Goal).filter(Goal.id == args.goal_id)
+    if user_id is not None:
+        goal_q = goal_q.filter(Goal.user_id == user_id)
+    goal = goal_q.first()
     if not goal:
         raise ValueError(f"Goal with id '{args.goal_id}' not found.")
 
@@ -159,6 +172,7 @@ def create_task(db: Session, **kwargs) -> dict[str, Any]:
         priority = "MEDIUM"
 
     task = Task(
+        user_id=goal.user_id or user_id,
         goal_id=args.goal_id,
         title=args.title.strip(),
         description=args.description.strip(),
@@ -175,9 +189,11 @@ def create_task(db: Session, **kwargs) -> dict[str, Any]:
     return {"created": True, "task": serialize_task(task)}
 
 
-def get_tasks(db: Session, **kwargs) -> dict[str, Any]:
+def get_tasks(db: Session, user_id: Optional[str] = None, **kwargs) -> dict[str, Any]:
     args = GetTasksToolArgs(**kwargs)
     query = db.query(Task)
+    if user_id is not None:
+        query = query.filter(Task.user_id == user_id)
     if args.goal_id:
         query = query.filter(Task.goal_id == args.goal_id)
     if args.status:
@@ -189,13 +205,16 @@ def get_tasks(db: Session, **kwargs) -> dict[str, Any]:
     return {"count": len(tasks), "tasks": [serialize_task(t) for t in tasks]}
 
 
-def update_task_status(db: Session, **kwargs) -> dict[str, Any]:
+def update_task_status(db: Session, user_id: Optional[str] = None, **kwargs) -> dict[str, Any]:
     args = UpdateTaskStatusToolArgs(**kwargs)
     status_upper = args.status.upper()
     if status_upper not in {"PENDING", "RUNNING", "DONE", "FAILED"}:
         raise ValueError(f"Invalid status '{args.status}'. Must be PENDING, RUNNING, DONE, or FAILED.")
 
-    task = db.query(Task).filter(Task.id == args.task_id).first()
+    q = db.query(Task).filter(Task.id == args.task_id)
+    if user_id is not None:
+        q = q.filter(Task.user_id == user_id)
+    task = q.first()
     if not task:
         raise ValueError(f"Task with id '{args.task_id}' not found.")
 
@@ -212,9 +231,12 @@ def update_task_status(db: Session, **kwargs) -> dict[str, Any]:
     return {"updated": True, "task": serialize_task(task)}
 
 
-def update_task(db: Session, **kwargs) -> dict[str, Any]:
+def update_task(db: Session, user_id: Optional[str] = None, **kwargs) -> dict[str, Any]:
     args = UpdateTaskToolArgs(**kwargs)
-    task = db.query(Task).filter(Task.id == args.task_id).first()
+    q = db.query(Task).filter(Task.id == args.task_id)
+    if user_id is not None:
+        q = q.filter(Task.user_id == user_id)
+    task = q.first()
     if not task:
         raise ValueError(f"Task with id '{args.task_id}' not found.")
 
@@ -242,10 +264,13 @@ def update_task(db: Session, **kwargs) -> dict[str, Any]:
     return {"updated": True, "task": serialize_task(task)}
 
 
-def get_task_history(db: Session, **kwargs) -> dict[str, Any]:
+def get_task_history(db: Session, user_id: Optional[str] = None, **kwargs) -> dict[str, Any]:
     args = GetTaskHistoryToolArgs(**kwargs)
     task_q = db.query(Task)
     replan_q = db.query(ReplanningHistory)
+    if user_id is not None:
+        task_q = task_q.filter(Task.user_id == user_id)
+        replan_q = replan_q.filter(ReplanningHistory.user_id == user_id)
     if args.goal_id:
         task_q = task_q.filter(Task.goal_id == args.goal_id)
         replan_q = replan_q.filter(ReplanningHistory.goal_id == args.goal_id)
@@ -265,10 +290,140 @@ def get_task_history(db: Session, **kwargs) -> dict[str, Any]:
                 "trigger_reason": r.trigger_reason,
                 "failed_task_id": r.failed_task_id,
                 "explanation": r.explanation,
-                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "created_at": iso_utc(r.created_at),
             }
             for r in replans
         ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 3, 4 & 5: Database Records, Progress Analyzer & Replanning Analysis
+# ---------------------------------------------------------------------------
+
+class AnalyzeProgressArgs(BaseModel):
+    goal_id: Optional[str] = None
+
+
+class ReplanAnalysisArgs(BaseModel):
+    goal_id: str
+    new_daily_hours: Optional[float] = None
+    new_deadline: Optional[str] = None
+
+
+def get_user_records(db: Session, user_id: Optional[str] = None, **kwargs) -> dict[str, Any]:
+    """Retrieve user-specific goals and summary counts from SQLite."""
+    goal_id = kwargs.get("goal_id")
+    q = db.query(Goal)
+    if user_id is not None:
+        q = q.filter(Goal.user_id == user_id)
+    if goal_id:
+        q = q.filter(Goal.id == goal_id)
+    goals = q.order_by(Goal.created_at.desc()).all()
+    return {
+        "goals_count": len(goals),
+        "goals": [
+            {
+                "id": g.id,
+                "title": g.title,
+                "deadline": g.deadline,
+                "daily_study_hours": g.daily_study_hours,
+                "status": g.status,
+                "tasks_count": len(g.tasks),
+            }
+            for g in goals
+        ],
+    }
+
+
+def analyze_progress(db: Session, user_id: Optional[str] = None, **kwargs) -> dict[str, Any]:
+    """Analyze real task completion, overdue items, and study hours from SQLite."""
+    args = AnalyzeProgressArgs(**kwargs)
+    q = db.query(Task)
+    if user_id is not None:
+        q = q.filter(Task.user_id == user_id)
+    if args.goal_id:
+        q = q.filter(Task.goal_id == args.goal_id)
+
+    tasks = q.all()
+    today_iso = date.today().isoformat()
+    total = len(tasks)
+    done = [t for t in tasks if t.status == "DONE"]
+    failed = [t for t in tasks if t.status == "FAILED"]
+    running = [t for t in tasks if t.status == "RUNNING"]
+    pending = [t for t in tasks if t.status == "PENDING"]
+    overdue = [
+        t
+        for t in tasks
+        if t.status in {"PENDING", "RUNNING"} and t.expected_completion_date < today_iso
+    ]
+
+    completed_hours = round(sum(float(t.estimated_hours or 0) for t in done), 2)
+    remaining_hours = round(
+        sum(float(t.estimated_hours or 0) for t in tasks if t.status != "DONE"), 2
+    )
+    completion_pct = round((len(done) / total) * 100, 1) if total > 0 else 0.0
+
+    risk_status = "ON_TRACK"
+    if failed or overdue:
+        risk_status = "AT_RISK" if len(failed) + len(overdue) <= 2 else "BEHIND"
+
+    return {
+        "total_tasks": total,
+        "completed_tasks": len(done),
+        "pending_tasks": len(pending),
+        "running_tasks": len(running),
+        "failed_tasks": len(failed),
+        "overdue_tasks": len(overdue),
+        "completion_percentage": completion_pct,
+        "completed_hours": completed_hours,
+        "remaining_hours": remaining_hours,
+        "risk_status": risk_status,
+        "overdue_titles": [t.title for t in overdue],
+        "failed_titles": [t.title for t in failed],
+    }
+
+
+def propose_replan_analysis(db: Session, user_id: Optional[str] = None, **kwargs) -> dict[str, Any]:
+    """Evaluate preserved DONE tasks vs remaining work and capacity for replanning."""
+    args = ReplanAnalysisArgs(**kwargs)
+    gq = db.query(Goal).filter(Goal.id == args.goal_id)
+    if user_id is not None:
+        gq = gq.filter(Goal.user_id == user_id)
+    goal = gq.first()
+    if not goal:
+        raise ValueError(f"Goal '{args.goal_id}' not found.")
+
+    target_deadline = args.new_deadline or goal.deadline
+    target_daily_hours = float(args.new_daily_hours or goal.daily_study_hours)
+
+    tasks = (
+        db.query(Task)
+        .filter(Task.goal_id == goal.id)
+        .order_by(Task.sequence.asc())
+        .all()
+    )
+    done_tasks = [t for t in tasks if t.status == "DONE"]
+    unfinished = [t for t in tasks if t.status != "DONE"]
+    rem_hours = round(sum(float(t.estimated_hours or 0) for t in unfinished), 2)
+
+    capacity = calculate_remaining_time(
+        deadline_date=target_deadline,
+        remaining_hours=rem_hours,
+        daily_hours=target_daily_hours,
+    )
+
+    return {
+        "goal_id": goal.id,
+        "goal_title": goal.title,
+        "deadline": target_deadline,
+        "daily_study_hours": target_daily_hours,
+        "preserved_done_count": len(done_tasks),
+        "unfinished_count": len(unfinished),
+        "remaining_hours": rem_hours,
+        "capacity_analysis": capacity,
+        "preserved_titles": [t.title for t in done_tasks],
+        "unfinished_titles": [t.title for t in unfinished],
     }
 
 
@@ -517,6 +672,39 @@ GEMINI_PLANNING_TOOLS = types.Tool(
                 },
             },
         ),
+        types.FunctionDeclaration(
+            name="get_user_records",
+            description="Retrieve user-specific goals and workload summaries from SQLite.",
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "goal_id": {"type": "STRING", "description": "Optional goal ID filter."},
+                },
+            },
+        ),
+        types.FunctionDeclaration(
+            name="analyze_progress",
+            description="Analyze task completion rate, overdue tasks, remaining hours, and risk status from SQLite.",
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "goal_id": {"type": "STRING", "description": "Optional goal ID filter."},
+                },
+            },
+        ),
+        types.FunctionDeclaration(
+            name="propose_replan_analysis",
+            description="Evaluate preserved completed tasks, unfinished work, and remaining study capacity before replanning.",
+            parameters={
+                "type": "OBJECT",
+                "properties": {
+                    "goal_id": {"type": "STRING"},
+                    "new_daily_hours": {"type": "NUMBER"},
+                    "new_deadline": {"type": "STRING"},
+                },
+                "required": ["goal_id"],
+            },
+        ),
     ]
 )
 
@@ -583,6 +771,9 @@ DB_TOOLS = {
     "update_task_status": update_task_status,
     "update_task": update_task,
     "get_task_history": get_task_history,
+    "get_user_records": get_user_records,
+    "analyze_progress": analyze_progress,
+    "propose_replan_analysis": propose_replan_analysis,
 }
 
 CALC_TOOLS = {
@@ -602,6 +793,7 @@ def dispatch_tool(
     run_id: Optional[str],
     goal_id: Optional[str],
     step_number: int,
+    user_id: Optional[str] = None,
     step_label: Optional[str] = None,
 ) -> dict[str, Any]:
     """
@@ -613,7 +805,7 @@ def dispatch_tool(
 
     try:
         if tool_name in DB_TOOLS:
-            result = DB_TOOLS[tool_name](db=db, **clean_args)
+            result = DB_TOOLS[tool_name](db=db, user_id=user_id, **clean_args)
         elif tool_name in CALC_TOOLS:
             result = CALC_TOOLS[tool_name](**clean_args)
         else:
@@ -622,6 +814,7 @@ def dispatch_tool(
         duration_ms = (time.perf_counter() - started) * 1000.0
         log_activity(
             db,
+            user_id=user_id,
             run_id=run_id,
             goal_id=goal_id,
             step_number=step_number,
@@ -639,6 +832,7 @@ def dispatch_tool(
         err_msg = str(exc)
         log_activity(
             db,
+            user_id=user_id,
             run_id=run_id,
             goal_id=goal_id,
             step_number=step_number,

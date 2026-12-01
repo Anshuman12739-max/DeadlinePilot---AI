@@ -1,7 +1,8 @@
-import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
   AlertCircle,
+  BrainCircuit,
   CheckCircle2,
   Loader2,
   Play,
@@ -21,7 +22,12 @@ const SAMPLE_PROMPTS = [
 
 export default function PlannerPage({ onNotify, onRefreshData }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const [goalPrompt, setGoalPrompt] = useState("");
+  const [targetDeadline, setTargetDeadline] = useState("");
+  const [dailyHours, setDailyHours] = useState("");
+  const [subject, setSubject] = useState("");
+  const [difficulty, setDifficulty] = useState("Intermediate");
   const [loading, setLoading] = useState(false);
   const [approving, setApproving] = useState(false);
   const [executing, setExecuting] = useState(false);
@@ -35,6 +41,32 @@ export default function PlannerPage({ onNotify, onRefreshData }) {
   const [reasoning, setReasoning] = useState("");
   const [savedGoal, setSavedGoal] = useState(null);
 
+  // Hydrate if navigated from Overview AI Command Center Hero
+  useEffect(() => {
+    const st = location.state;
+    if (st?.initialPrompt) {
+      setGoalPrompt(st.initialPrompt);
+    }
+    if (st?.initialPlanResponse) {
+      const res = st.initialPlanResponse;
+      setReasoning(res.agent_reasoning || "");
+      if (res.status === "CLARIFICATION_NEEDED" || res.needs_clarification) {
+        setClarification(res);
+        setDraftPlan(null);
+        const initAns = {};
+        (res.clarifying_questions || []).forEach((q) => {
+          initAns[q] = "";
+        });
+        setAnswers(initAns);
+      } else {
+        setClarification(null);
+        setDraftPlan(res.plan);
+      }
+      // Clear router state so browser reload doesn't replay stale draft
+      window.history.replaceState({}, document.title);
+    }
+  }, [location.state]);
+
   const handleGenerate = async (e, withAnswers = null) => {
     if (e) e.preventDefault();
     if (!goalPrompt.trim()) {
@@ -45,14 +77,26 @@ export default function PlannerPage({ onNotify, onRefreshData }) {
     setLoading(true);
     setSavedGoal(null);
     try {
-      const res = await api.planGoal(goalPrompt.trim(), withAnswers);
+      const constraints = [
+        targetDeadline ? `Target deadline: ${targetDeadline}.` : "",
+        dailyHours ? `Daily available study hours: ${dailyHours} hours/day.` : "",
+        subject.trim() ? `Subject: ${subject.trim()}.` : "",
+        difficulty ? `Difficulty level: ${difficulty}.` : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const enrichedPrompt = constraints
+        ? `${goalPrompt.trim()} (${constraints})`
+        : goalPrompt.trim();
+
+      const res = await api.planGoal(enrichedPrompt, withAnswers);
       setReasoning(res.agent_reasoning || "");
 
       if (res.status === "CLARIFICATION_NEEDED" || res.needs_clarification) {
         setClarification(res);
         setDraftPlan(null);
         const initialAns = {};
-        (res.clarifying_questions || []).forEach((q, idx) => {
+        (res.clarifying_questions || []).forEach((q) => {
           initialAns[q] = answers[q] || "";
         });
         setAnswers(initialAns);
@@ -166,10 +210,10 @@ export default function PlannerPage({ onNotify, onRefreshData }) {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-white">AI Study Planner</h1>
+        <h1 className="text-2xl font-bold text-white tracking-tight">AI Study Planner</h1>
         <p className="text-sm text-slate-400">
-          Describe your exam or study objective in plain English. Gemini calls real schedule tools
-          and creates an editable plan awaiting your approval.
+          Describe your exam or study objective in plain English. Gemini invokes Schedule Calculator
+          tools and drafts an editable study plan for your approval.
         </p>
       </div>
 
@@ -180,7 +224,7 @@ export default function PlannerPage({ onNotify, onRefreshData }) {
             <Sparkles className="w-4 h-4 text-violet-400" />
             Natural-Language Goal Prompt
           </label>
-          <span className="text-xs text-slate-500">Powered by Gemini Function Calling</span>
+          <span className="text-[11px] font-mono text-slate-400">Gemini Function Calling</span>
         </div>
 
         <textarea
@@ -191,6 +235,54 @@ export default function PlannerPage({ onNotify, onRefreshData }) {
           className="input-dark text-sm leading-relaxed"
         />
 
+        {/* Optional Structured Constraints */}
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Deadline (optional)</label>
+            <input
+              type="date"
+              value={targetDeadline}
+              onChange={(e) => setTargetDeadline(e.target.value)}
+              className="input-dark py-2 text-xs"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Daily Hours (optional)</label>
+            <input
+              type="number"
+              step="0.5"
+              min="0.5"
+              max="16"
+              value={dailyHours}
+              onChange={(e) => setDailyHours(e.target.value)}
+              placeholder="e.g. 3"
+              className="input-dark py-2 text-xs"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Subject (optional)</label>
+            <input
+              type="text"
+              value={subject}
+              onChange={(e) => setSubject(e.target.value)}
+              placeholder="e.g. Python, Math"
+              className="input-dark py-2 text-xs"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Difficulty</label>
+            <select
+              value={difficulty}
+              onChange={(e) => setDifficulty(e.target.value)}
+              className="input-dark py-2 text-xs"
+            >
+              <option value="Beginner">Beginner</option>
+              <option value="Intermediate">Intermediate</option>
+              <option value="Advanced">Advanced</option>
+            </select>
+          </div>
+        </div>
+
         {/* Quick Sample Prompts */}
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs text-slate-400">Quick examples:</span>
@@ -199,7 +291,7 @@ export default function PlannerPage({ onNotify, onRefreshData }) {
               key={i}
               type="button"
               onClick={() => setGoalPrompt(sample)}
-              className="text-xs px-2.5 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 border border-slate-700/60 transition"
+              className="text-xs px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 border border-white/[0.08] transition"
             >
               Sample {i + 1}
             </button>
@@ -216,15 +308,33 @@ export default function PlannerPage({ onNotify, onRefreshData }) {
             ) : (
               <>
                 <Wand2 className="w-4 h-4" />
-                Generate Study Plan
+                Generate Plan
               </>
             )}
           </button>
         </div>
       </form>
 
+      {/* AI Processing Indicator */}
+      {loading && (
+        <div className="glass-card p-6 border-violet-500/35 running-glow flex items-center gap-4">
+          <div className="w-11 h-11 rounded-2xl bg-violet-500/20 border border-violet-400/30 flex items-center justify-center text-violet-300 shrink-0">
+            <BrainCircuit className="w-6 h-6 animate-pulse" />
+          </div>
+          <div className="space-y-1">
+            <div className="text-sm font-semibold text-white">
+              Agent Reasoning & Tool Execution in Progress...
+            </div>
+            <div className="text-xs text-slate-400">
+              Calling validate_deadline(), calculate_available_days(), and estimate_task_schedule()
+              via Google Gemini.
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Clarification Interface */}
-      {clarification && (
+      {clarification && !loading && (
         <form
           onSubmit={handleSubmitClarification}
           className="glass-card p-6 border-amber-500/40 space-y-4"
@@ -265,9 +375,9 @@ export default function PlannerPage({ onNotify, onRefreshData }) {
       )}
 
       {/* Editable Plan Preview & Approval */}
-      {draftPlan && (
+      {draftPlan && !loading && (
         <div className="glass-card p-6 space-y-6 border-violet-500/30">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-white/[0.08] pb-4">
             <div>
               <span className="text-xs font-semibold uppercase tracking-wider text-violet-400">
                 Editable Draft Plan • Awaiting Approval
@@ -277,6 +387,15 @@ export default function PlannerPage({ onNotify, onRefreshData }) {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={(e) => handleGenerate(e, null)}
+                disabled={loading}
+                className="btn-secondary text-xs py-2"
+              >
+                <Wand2 className="w-3.5 h-3.5" />
+                Regenerate
+              </button>
               <button
                 type="button"
                 onClick={handleAddTask}
@@ -369,7 +488,7 @@ export default function PlannerPage({ onNotify, onRefreshData }) {
             {draftPlan.tasks.map((task, idx) => (
               <div
                 key={idx}
-                className="rounded-xl bg-[#070b1c]/80 border border-slate-800 p-4 space-y-3"
+                className="rounded-xl bg-[#070A14]/85 border border-white/[0.07] p-4 space-y-3"
               >
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 flex-1">
@@ -482,4 +601,3 @@ export default function PlannerPage({ onNotify, onRefreshData }) {
     </div>
   );
 }
-
