@@ -1,0 +1,64 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-[#060916] text-slate-100 font-sans;
+    background-image:
+      radial-gradient(circle at 15% 10%, rgba(139, 92, 246, 0.14), transparent 35%),
+      radial-gradient(circle at 85% 15%, rgba(59, 130, 246, 0.12), transparent 35%),
+      radial-gradient(circle at 50% 90%, rgba(6, 182, 212, 0.08), transparent 40%);
+    background-attachment: fixed;
+  }
+}
+
+@layer components {
+  .glass-card {
+    @apply bg-[#0d142d]/80 backdrop-blur-xl border border-slate-700/50 rounded-2xl shadow-xl;
+  }
+
+  .glass-card-hover {
+    @apply glass-card transition-all duration-200 hover:border-violet-500/40 hover:shadow-glow;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl font-medium text-sm text-white
+      bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-500 hover:to-blue-500
+      shadow-lg shadow-violet-900/30 transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl font-medium text-sm text-slate-200
+      bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700/70 transition-all duration-200
+      disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .btn-danger {
+    @apply inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl font-medium text-sm text-rose-100
+      bg-rose-600/85 hover:bg-rose-500 border border-rose-500/40 transition-all duration-200
+      disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .input-dark {
+    @apply w-full rounded-xl bg-[#070b1c]/90 border border-slate-700/70 px-3.5 py-2.5 text-sm text-slate-100
+      placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-violet-500/50 focus:border-violet-500 transition;
+  }
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #060916;
+}
+::-webkit-scrollbar-thumb {
+  background: #1e293b;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}
+

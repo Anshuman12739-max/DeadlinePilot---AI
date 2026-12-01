@@ -1,0 +1,14 @@
+/* Additional animations */
+@keyframes pulse-border {
+  0%, 100% {
+    border-color: rgba(59, 130, 246, 0.35);
+  }
+  50% {
+    border-color: rgba(139, 92, 246, 0.75);
+  }
+}
+
+.running-glow {
+  animation: pulse-border 1.8s ease-in-out infinite;
+}
+
