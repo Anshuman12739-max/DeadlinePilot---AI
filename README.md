@@ -171,11 +171,14 @@ You can deploy directly via the included [render.yaml](render.yaml) Blueprint or
 4. Environment Variables: `GEMINI_API_KEY`, `GEMINI_MODEL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `CORS_ORIGINS` (set to your deployed frontend URL).
 5. **Persistent SQLite Storage Requirement:** Render's container filesystem is ephemeral across deploys/restarts. Attach a **Render Persistent Disk** mounted at `/data` and set `DATABASE_URL=sqlite:////data/deadlinepilot.db` (or configure an external PostgreSQL `DATABASE_URL`).
 
-### 2. Frontend on Render (Static Site)
-1. Root Directory: `frontend`
-2. Build Command: `npm install && npm run build` | Publish Directory: `dist`
-3. Rewrite Rule (for React Router SPA routes): `/*` → `/index.html` (`Rewrite`)
-4. Environment Variables: `VITE_API_BASE_URL` (your deployed Render backend URL), `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`.
+### 2. Frontend on Vercel (Recommended) or Render Static Site
+1. Import the repository into **Vercel** and set Root Directory to `frontend` (`frontend/vercel.json` handles React Router SPA rewrites).
+2. Build Command: `npm run build` | Output Directory: `dist`.
+3. Add Environment Variables for Production & Preview:
+   - `VITE_API_BASE_URL` (your deployed Render backend URL, e.g. `https://deadlinepilot-ai-g1ls.onrender.com`)
+   - `VITE_SUPABASE_URL` (your Supabase Project URL)
+   - `VITE_SUPABASE_ANON_KEY` (your Supabase public publishable/anon key)
+4. Or deploy as a Render Static Site using [render.yaml](render.yaml) with rewrite `/*` → `/index.html`.
 
 ---
 
