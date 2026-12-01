@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     ai_cache_ttl_seconds: int = 1800
     database_url: str = f"sqlite:///{(BASE_DIR / 'deadlinepilot.db').as_posix()}"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    cors_origin_regex: str = r"^https://deadlinepilot-ai-frontend(?:-[a-z0-9-]+)?\.vercel\.app$"
     agent_max_retries: int = 2
     supabase_url: str = ""
     supabase_publishable_key: str = ""
@@ -31,7 +32,12 @@ class Settings(BaseSettings):
 
     @property
     def cors_origin_list(self) -> list[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        cleaned: list[str] = []
+        for item in self.cors_origins.split(","):
+            origin = item.strip().strip('"').strip("'").rstrip("/")
+            if origin:
+                cleaned.append(origin)
+        return cleaned
 
 
 settings = Settings()

@@ -215,3 +215,30 @@ def test_invalid_input_and_missing_api_key_handling():
             assert "GEMINI_API_KEY" in no_key_res.json()["detail"]
     finally:
         settings.gemini_api_key = original_key
+
+
+def test_cors_supports_vercel_production_and_preview_origins():
+    with TestClient(app) as client:
+        for origin in (
+            "https://deadlinepilot-ai-frontend.vercel.app",
+            "https://deadlinepilot-ai-frontend-8bxhw9pdx-nextwave8.vercel.app",
+        ):
+            res = client.options(
+                "/health",
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "GET",
+                },
+            )
+            assert res.status_code == 200
+            assert res.headers.get("access-control-allow-origin") == origin
+
+        blocked = client.options(
+            "/health",
+            headers={
+                "Origin": "https://evil-site.example.com",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert blocked.status_code == 400
+        assert blocked.headers.get("access-control-allow-origin") is None
